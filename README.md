@@ -1,76 +1,73 @@
 # Joy-Con 2 Bridge
 
-Homebrew voor een Switch 1 met Atmosphère: verbindt Joy-Con 2's (Switch 2) via Bluetooth LE en biedt ze
-aan het systeem aan als gewone controller.
+Homebrew for a Switch 1 running Atmosphère: connects Joy-Con 2 controllers (Switch 2) via Bluetooth LE and presents them to the system as standard controllers.
 
-Ontwikkelaar: Mats.
+Developer: Mats.
 
-**Status: een paar Joy-Con 2's werkt op firmware 22.5.0 (Atmosphère 1.12.2), ook in games, met motion controls en met de
-overlay.**
+**Status: Some Joy-Con 2 controllers work on firmware 22.5.0 (Atmosphère 1.12.2), including in games, with motion controls and the overlay.**
 
-| Stap | Wat | Status |
+| Step | Feature | Status |
 | --- | --- | --- |
-| 1 | Verbinden, knoppen en sticks, virtuele controller | verbinden en invoer bevestigd op firmware 22.5.0 |
-| 2 | Sysmodule: hetzelfde op de achtergrond, dus ook in games | werkt, ook als paar |
-| 3 | Motion controls doorgeven | werkt |
-| 4 | Overlay voor Ultrahand/Tesla | werkt |
+| 1 | Connection, buttons and sticks, virtual controller | Connection and input confirmed on firmware 22.5.0 |
+| 2 | Sysmodule: runs in the background, including in games | Working, including paired controllers |
+| 3 | Motion control passthrough | Working |
+| 4 | Ultrahand/Tesla overlay | Working |
 
-## Installeren
+## Installation
 
-1. Kopieer `joycon2-bridge.nro` naar `/switch/` op de SD-kaart.
-2. Open "Joy-Con 2 Bridge" in het homebrew-menu. De app installeert en start het achtergrondprogramma zelf, en werkt het ook
-   bij als er een nieuwere app op de kaart staat.
-3. Houd SYNC op de Joy-Con 2 ingedrukt tot de lampjes lopen. Zet een Switch 2 in de buurt uit.
-4. Sluit de app met `-` + `+` en start een game.
+1. Copy `joycon2-bridge.nro` to `/switch/` on your SD card.
+2. Open "Joy-Con 2 Bridge" in the Homebrew Menu. The app automatically installs and starts the background module, and updates it when a newer version is available on the SD card.
+3. Hold the SYNC button on the Joy-Con 2 until the lights start cycling. Turn off any nearby Switch 2 consoles.
+4. Close the app using `-` + `+` and launch a game.
 
-Heb je Ultrahand of Tesla (de map `/switch/.overlays` bestaat), dan zet de app ook de overlay neer. Die toont wat er verbonden is en
-heeft schakelaars voor aan/uit en starten met de Switch.
+If you have Ultrahand or Tesla (the `/switch/.overlays` folder exists), the app also installs the overlay. It displays connected controllers and provides toggles for enabling/disabling the bridge and starting it automatically with the Switch.
 
-Werkt alles, zet dan met `-` + `Y` automatisch starten aan.
+Once everything works, enable automatic startup using `-` + `Y`.
 
-Verwijderen: stop het in de app en verwijder `/atmosphere/contents/4200000000004A32`, `/switch/.overlays/joycon2-bridge.ovl` en `/switch/joycon2-bridge.nro`.
-Start de Switch niet goed op nadat automatisch starten aan staat, verwijder dan die eerste map via een pc.
+**Uninstallation:** Stop the module in the app, then delete `/atmosphere/contents/4200000000004A32`, `/switch/.overlays/joycon2-bridge.ovl` and `/switch/joycon2-bridge.nro`.
 
-## Goed om te weten
+If your Switch fails to boot properly after enabling automatic startup, remove the first folder using a PC.
 
-- Elke Joy-Con 2 verschijnt als losse Joy-Con (L) of (R). Een paar maak je in "Houvast/volgorde wijzigen" met L en R tegelijk.
-  In de app kun je met `-` + `A` kiezen voor samen een Pro Controller.
-- Twee tegelijk: druk SYNC op allebei, vlak na elkaar. Na de eerste wordt nog 8 seconden naar de tweede gezocht. Is er al een
-  verbonden, houd daarop dan eerst SL + SR 3 seconden vast. Zoeken tijdens een verbinding kan niet: dat laat Bluetooth crashen.
-- Koppelen kan ook in "Houvast/volgorde wijzigen". Het zoeken wisselt daar af met dat van de Switch zelf.
-- HOS wist SL en SR waarschijnlijk uit virtuele Joy-Cons, zodat een enkele Joy-Con dwars gebruiken lastig is. Als Pro Controller
-  werken SL en SR bij een enkele Joy-Con als L en R.
-- Na slaapstand of verbreken is SYNC opnieuw nodig; er wordt niets in de Joy-Con opgeslagen.
-- Na drie minuten zonder Joy-Con 2 wordt er rustiger gezocht; verbinden kan dan tot zo'n 15 seconden duren.
-- De C-knop bestaat niet op een Switch 1 en doet niets.
-- Motion controls: de eerste keer dat de app open is met een verbonden Joy-Con 2, meet hij zelf (6 seconden) hoe HOS de
-  bewegingssensor van een virtuele controller uitleest. Opnieuw meten: `-` + `L`. Uitkomst: `motion-mode` in de logmap.
-- Log: `sdmc:/switch/joycon2-bridge/log.txt`, het vorige in `log-previous.txt`.
+## Important Notes
 
-## Bouwen
+- Each Joy-Con 2 appears as a separate Joy-Con (L) or (R). To pair them, use "Change Grip/Order" and press L and R simultaneously. In the app, you can use `-` + `A` to combine them into a single Pro Controller.
+- Two controllers at once: press SYNC on both controllers shortly after each other. After detecting the first controller, the app searches for a second one for another 8 seconds. If one is already connected, hold SL + SR on it for 3 seconds first. Searching while a controller is connected is not supported, as it causes Bluetooth to crash.
+- Pairing is also possible through "Change Grip/Order". The app alternates between its own search and the Switch's built-in search.
+- HOS probably clears SL and SR inputs from virtual Joy-Cons, making it difficult to use a single Joy-Con sideways. In Pro Controller mode, SL and SR work as L and R for a single Joy-Con.
+- After sleep mode or disconnection, SYNC must be pressed again. No pairing information is stored on the Joy-Con.
+- After three minutes without a Joy-Con 2, the app searches less frequently. Reconnecting can then take up to approximately 15 seconds.
+- The C button does not exist on the Switch 1 and therefore does nothing.
+- Motion controls: the first time the app is opened with a connected Joy-Con 2, it automatically measures how HOS reads the motion sensor of a virtual controller (6 seconds). To recalibrate, press `-` + `L`. The result is saved as `motion-mode` in the log directory.
+- Logs: `sdmc:/switch/joycon2-bridge/log.txt`. The previous log is saved as `log-previous.txt`.
 
-De overlay gebruikt [libultrahand](https://github.com/ppkantorski/libultrahand) (GPLv2); haal die eerst op:
+## Building
 
-    git clone https://github.com/ppkantorski/libultrahand overlay/libultrahand
-    git -C overlay/libultrahand checkout 7572558d23537a983711b99686fe1f6f5782467c
+The overlay uses [libultrahand](https://github.com/ppkantorski/libultrahand) (GPLv2). Clone it first:
 
-Daarna met Docker:
+```bash
+git clone https://github.com/ppkantorski/libultrahand overlay/libultrahand
+git -C overlay/libultrahand checkout 7572558d23537a983711b99686fe1f6f5782467c
+```
 
-    docker run --rm -v "$PWD":/p -w /p devkitpro/devkita64 make pakket
+Then build using Docker:
 
-De mappen voor de SD-kaart staan daarna in `pakket/`.
+```bash
+docker run --rm -v "$PWD":/p -w /p devkitpro/devkita64 make pakket
+```
 
-`make test` draait de protocol- en verbindingstests op een gewone pc (alleen gcc nodig).
+The SD card directory structure will be generated in `pakket/`.
 
-## Opbouw
+`make test` runs the protocol and connection tests on a regular PC (GCC required).
 
-- `source/jc2_protocol.c` – Joy-Con 2-protocol, los van de Switch te testen
-- `source/motion.c` – beweging omrekenen, rustwaarde van de gyro bijhouden, bewegingstest
-- `source/ble_link.c` – zoeken, verbinden en uitlezen via de BLE-functies van HOS
-- `source/vpad.c` – virtuele controllers (hid:dbg HDLS)
-- `sysmodule/` – het achtergrondprogramma
-- `overlay/` – overlay voor Ultrahand/Tesla
-- `assets/make_icon.py` – tekent `icon.jpg`
-- `app/main.c` – bedieningspaneel
+## Project Structure
 
-Protocolinformatie: [switch2_controller_research](https://github.com/ndeadly/switch2_controller_research) van ndeadly.
+- `source/jc2_protocol.c` – Joy-Con 2 protocol, independently testable without the Switch
+- `source/motion.c` – Motion conversion, gyro resting-value tracking and motion testing
+- `source/ble_link.c` – Scanning, connecting and reading input through HOS BLE functions
+- `source/vpad.c` – Virtual controllers (hid:dbg HDLS)
+- `sysmodule/` – Background module
+- `overlay/` – Ultrahand/Tesla overlay
+- `assets/make_icon.py` – Generates `icon.jpg`
+- `app/main.c` – Control panel
+
+Protocol research: [switch2_controller_research](https://github.com/ndeadly/switch2_controller_research) by ndeadly.
