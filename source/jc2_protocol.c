@@ -123,3 +123,16 @@ void jc2_apply_stick_cal(const Jc2StickCal *c, uint16_t rx, uint16_t ry, int32_t
     *x = (int32_t)(dx / mag * target * 32767.0f);
     *y = (int32_t)(dy / mag * target * 32767.0f);
 }
+
+// Indeling volgens de Switch 2-driver van SDL. De toonhoogten zijn vast: hoe Hz wordt omgerekend is niet beschreven.
+void jc2_build_rumble(uint8_t out[JC2_RUMBLE_SIZE], uint8_t counter, float low, float high) {
+    const uint16_t hf = 0x187, lf = 0x112, max = 29000; // SDL begrenst de sterkte om de Joy-Con te sparen
+    const uint16_t ha = (uint16_t)(high * max), la = (uint16_t)(low * max);
+    memset(out, 0, JC2_RUMBLE_SIZE);
+    out[1] = 0x50 | (counter & 0x0F);
+    out[2] = hf & 0xFF;
+    out[3] = ((ha >> 4) & 0xFC) | (hf >> 8);
+    out[4] = (uint8_t)((ha >> 12) | (lf << 4));
+    out[5] = (la & 0xC0) | ((lf >> 4) & 0x3F);
+    out[6] = la >> 8;
+}

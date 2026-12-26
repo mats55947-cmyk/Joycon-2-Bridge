@@ -40,7 +40,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	joycon2-bridge-ovl
 APP_TITLE	:=	Joy-Con 2 Bridge
 APP_AUTHOR	:=	Mats
-APP_VERSION	:=	0.5.0
+APP_VERSION	:=	0.7.0
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data

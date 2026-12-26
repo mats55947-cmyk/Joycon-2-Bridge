@@ -41,7 +41,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	joycon2-bridge-sys
 APP_TITLE	:=	Joy-Con 2 Bridge
 APP_AUTHOR	:=	Joy-Con 2 Bridge
-APP_VERSION	:=	0.5.0
+APP_VERSION	:=	0.7.0
 BUILD		:=	build
 SOURCES		:=	source ../source
 DATA		:=	data

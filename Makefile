@@ -22,9 +22,13 @@ test:
 	./build-test/test_protocol < $(CAPTURE)
 	gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -g -fsanitize=address,undefined -Itests/mock tests/test_link.c source/ble_link.c source/jc2_protocol.c source/motion.c -lm -lpthread -o build-test/test_link
 	gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -g -fsanitize=address,undefined -Itests/mock_vpad tests/test_vpad.c source/vpad.c source/motion.c source/jc2_protocol.c -lm -lpthread -o build-test/test_vpad
+	gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -g -fsanitize=address,undefined -Itests/mock_vpad -Isource tests/test_power.c sysmodule/source/power.c source/log.c -o build-test/test_power
+	cd build-test && ./test_power
+	gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -g -fsanitize=address,undefined -Itests/mock_vpad -Isource tests/test_players.c sysmodule/source/players.c -o build-test/test_players
+	./build-test/test_players
 	@# tegelijk: elke variant heeft eigen nagebootste hardware
-	@fail=0; ./build-test/test_vpad > build-test/vpad.txt 2>&1 & pv=$$!; for v in app b r; do ./build-test/test_link $$( [ $$v = app ] || echo $$v ) > build-test/$$v.txt 2>&1 & eval p_$$v=$$!; done; \
-	for v in app b r; do eval wait \$$p_$$v || fail=1; cat build-test/$$v.txt; done; wait $$pv || fail=1; cat build-test/vpad.txt; exit $$fail
+	@fail=0; ./build-test/test_vpad > build-test/vpad.txt 2>&1 & pv=$$!; for v in app b r k; do ./build-test/test_link $$( [ $$v = app ] || echo $$v ) > build-test/$$v.txt 2>&1 & eval p_$$v=$$!; done; \
+	for v in app b r k; do eval wait \$$p_$$v || fail=1; cat build-test/$$v.txt; done; wait $$pv || fail=1; cat build-test/vpad.txt; exit $$fail
 else
 
 #---------------------------------------------------------------------------------
@@ -69,7 +73,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	joycon2-bridge
 APP_TITLE	:=	Joy-Con 2 Bridge
 APP_AUTHOR	:=	Mats
-APP_VERSION	:=	0.5.0
+APP_VERSION	:=	0.7.0
 BUILD		:=	build
 SOURCES		:=	app source
 DATA		:=	data

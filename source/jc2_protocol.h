@@ -76,6 +76,10 @@ size_t jc2_build_flash_read(uint8_t *out, size_t cap, uint32_t address, uint8_t 
 // Haalt de data uit een flash-antwoord. NULL als dit niet het antwoord op dit adres is.
 const uint8_t *jc2_flash_response(const uint8_t *data, size_t size, uint32_t address, uint8_t length);
 
+// Trilpakket voor de vibratie-characteristic; sterkte 0..1 voor de lage en de hoge band.
+#define JC2_RUMBLE_SIZE 0x2A
+void jc2_build_rumble(uint8_t out[JC2_RUMBLE_SIZE], uint8_t counter, float low, float high);
+
 #define JC2_FLASH_FACTORY_STICK 0x130A8 // 9 bytes
 #define JC2_FLASH_USER_STICK    0x1FC040 // 2 bytes magic (B2 A1) + 9 bytes
 bool jc2_parse_stick_cal(const uint8_t data[9], Jc2StickCal *out);

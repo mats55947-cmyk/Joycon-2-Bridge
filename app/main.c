@@ -197,10 +197,71 @@ static void endMotionTest(void) {
     if (f) { fprintf(f, "%s %f\n", names[best], scale); fclose(f); }
 }
 
+// Triltest in twee delen: eerst laat het achtergrondprogramma de Joy-Con 2's zelf trillen, daarna doet de app het zoals een
+// game dat doet. Voel je alleen de eerste, dan geeft HOS het trillen niet door aan een virtuele controller.
+static u64 g_rumble_start;
+
+static void rumbleTestFrame(PadState *player) {
+    static HidVibrationDeviceHandle h[16];
+    static int n;
+    static bool logged;
+    if (!g_rumble_start) return;
+    const u64 ms = armTicksToNs(armGetSystemTick() - g_rumble_start) / 1000000;
+    if (ms < 3000) { n = -1; logged = false; return; }
+    if (n < 0) {
+        n = 0;
+        for (int i = 0; i < 8; i++) {
+            const u32 s = padGetStyleSet(&player[i]);
+            const HidNpadStyleTag style = s & HidNpadStyleTag_NpadFullKey ? HidNpadStyleTag_NpadFullKey : s & HidNpadStyleTag_NpadJoyDual ? HidNpadStyleTag_NpadJoyDual :
+                s & HidNpadStyleTag_NpadJoyLeft ? HidNpadStyleTag_NpadJoyLeft : HidNpadStyleTag_NpadJoyRight;
+            const int k = style == HidNpadStyleTag_NpadFullKey || style == HidNpadStyleTag_NpadJoyDual ? 2 : 1;
+            if (padIsConnected(&player[i]) && (s & style) && R_SUCCEEDED(hidInitializeVibrationDevices(&h[n], k, HidNpadIdType_No1 + i, style))) n += k;
+        }
+        bool allowed = false;
+        hidIsVibrationPermitted(&allowed);
+        logf_("rumble test: second buzz to %d devices, vibration in System Settings %s", n, allowed ? "on" : "OFF");
+        snprintf(g_message, sizeof(g_message), allowed ? "Rumble test: buzz 2 (like a game does it)" : "\x1b[31mController vibration is OFF in System Settings\x1b[0m");
+    }
+    const bool stop = ms >= 3800;
+    for (int i = 0; i < n; i++) {
+        const HidVibrationValue v = { .amp_low = stop ? 0 : 0.5f, .freq_low = 160, .amp_high = stop ? 0 : 0.5f, .freq_high = 320 };
+        const Result rc = hidSendVibrationValue(h[i], &v);
+        if (ms < 3400 || logged) continue;
+        HidVibrationValue back = {0};
+        const Result rc2 = hidGetActualVibrationValue(h[i], &back);
+        logf_("  device %d: send 0x%x, read back 0x%x %.2f %.2f", i, rc, rc2, back.amp_low, back.amp_high);
+    }
+    if (ms >= 3400) logged = true;
+    if (stop) {
+        g_rumble_start = 0;
+        snprintf(g_message, sizeof(g_message), "Rumble test done. Only felt the first buzz? Please send the log.");
+    }
+}
+
 static const char *styleName(PadState *p) {
     const u32 s = padGetStyleSet(p);
+    const u32 halves = padGetAttributes(p) & (HidNpadAttribute_IsLeftConnected | HidNpadAttribute_IsRightConnected);
+    if (padIsConnected(p) && !(s & HidNpadStyleTag_NpadFullKey) && (s & HidNpadStyleTag_NpadJoyDual)) {
+        if (halves == HidNpadAttribute_IsLeftConnected) return "(L) upright";
+        if (halves == HidNpadAttribute_IsRightConnected) return "(R) upright";
+    }
     return !padIsConnected(p) ? "-" : s & HidNpadStyleTag_NpadFullKey ? "Pro Controller" : s & HidNpadStyleTag_NpadJoyDual ? "Joy-Con pair" :
-        s & HidNpadStyleTag_NpadJoyLeft ? "Joy-Con (L)" : s & HidNpadStyleTag_NpadJoyRight ? "Joy-Con (R)" : "other";
+        s & HidNpadStyleTag_NpadJoyLeft ? "(L) sideways" : s & HidNpadStyleTag_NpadJoyRight ? "(R) sideways" : "other";
+}
+
+// Vastleggen wat een gewoon programma ziet; dat kan afwijken van wat het achtergrondprogramma ziet
+static void logViewChanges(PadState *player) {
+    static const char *last[8];
+    for (int i = 0; i < 8; i++) {
+        const char *now = styleName(&player[i]);
+        if (last[i] ? strcmp(last[i], now) != 0 : now[0] != '-') logf_("app sees player %d: %s", i + 1, now);
+        last[i] = now;
+    }
+}
+
+static void printJoycon(const char *name, int state, int battery) {
+    if (state == 3) printf("%s \x1b[%dm%s\x1b[0m   ", name, battery ? 32 : 31, batteryName(battery));
+    else printf("%s %s   ", name, state ? "connecting..." : "not connected");
 }
 
 static void printButtons(u64 b) {
@@ -248,6 +309,8 @@ int main(int argc, char **argv) {
     char version[16] = "";
     bool is_running = false, boot = false, pro = false;
     u64 frame = 0;
+    Status status = {};
+    int use = 0;
     while (appletMainLoop()) {
         padUpdate(&any);
         for (int i = 0; i < 8; i++) padUpdate(&player[i]);
@@ -265,10 +328,29 @@ int main(int argc, char **argv) {
             if (down & HidNpadButton_Y) { toggleBoot(); changed = true; }
             if (down & HidNpadButton_A) { toggleView(); changed = true; }
             if (down & HidNpadButton_B) { openMenu(); changed = true; }
+            if (down & HidNpadButton_ZL) {
+                snprintf(g_message, sizeof(g_message), nextUse() ? "Joy-Con use changed" : "\x1b[31mChange failed\x1b[0m");
+                changed = true;
+            }
+            if (down & HidNpadButton_ZR) {
+                snprintf(g_message, sizeof(g_message), touch(SEARCH_PATH) ? "Searching: hold SYNC on the Joy-Con 2" : "\x1b[31mSearch failed\x1b[0m");
+                changed = true;
+            }
+            if ((down & HidNpadButton_R) && !g_rumble_start && status.state[0] != 3 && status.state[1] != 3) {
+                snprintf(g_message, sizeof(g_message), "Rumble test: connect a Joy-Con 2 first");
+                changed = true;
+            } else if ((down & HidNpadButton_R) && !g_rumble_start && touch(RUMBLE_PATH)) {
+                g_rumble_start = armGetSystemTick();
+                snprintf(g_message, sizeof(g_message), "Rumble test: buzz 1 (directly to the Joy-Con 2)");
+                changed = true;
+            }
             if ((down & HidNpadButton_L) && !g_testing) { askMotionTest(); changed = true; }
         }
         const bool slow = changed || frame % 60 == 0;
-        if (slow) { is_running = running(); boot = exists(BOOT_FLAG); pro = exists(PRO_PATH); runningVersion(version); }
+        if (slow) { is_running = running(); boot = exists(BOOT_FLAG); pro = exists(PRO_PATH); runningVersion(version); use = readUse(); }
+        if (changed || frame % 30 == 0) status = is_running ? readStatus() : (Status){};
+        logViewChanges(player);
+        rumbleTestFrame(player);
         if (g_testing) sampleMotion();
         if (frame % 10 == 0) {
             const bool probing = exists(PROBING_PATH);
@@ -282,11 +364,17 @@ int main(int argc, char **argv) {
             printf("Background program : %s %s" EOL, is_running ? "\x1b[32mRUNNING\x1b[0m" : "\x1b[31mOFF\x1b[0m", is_running ? version : "");
             printf("Start with Switch  : %s" EOL, boot ? "on" : "off");
             printf("Shown as           : %s" EOL, pro ? "one Pro Controller" : "separate Joy-Cons (L) and (R)");
+            static const char *const uses[] = { "automatic: one = sideways, two = pair", "each one sideways, for its own player", "the Switch decides" };
+            printf("Joy-Con use        : %s" EOL, uses[use]);
             printf("Motion controls    : %s" EOL, g_motion);
             printf("Overlay            : %s" EOL, g_overlay);
-            printf("%s" EOL EOL, g_message);
-            printf("Pair: hold SYNC until the lights run. For two: do this on both, right after each other." EOL);
-            printf("Already one connected? Hold SL + SR on it for 3 seconds, then pair both together." EOL EOL);
+            printf("Joy-Con 2          : ");
+            printJoycon("L", status.state[0], status.battery[0]);
+            printJoycon("R", status.state[1], status.battery[1]);
+            printf(EOL "                     %.55s" EOL, status.activity);
+            printf("%s" EOL, g_message);
+            printf("Pair: hold SYNC until the lights run. For two: right after each other." EOL);
+            printf("One already works? Hold SYNC on the other one, then press - and ZR." EOL EOL);
             printf("\x1b[36mWhat the Switch sees per player\x1b[0m" EOL);
             for (int i = 0; i < 8; i++) {
                 const HidAnalogStickState l = padGetStickPos(&player[i], 0), r = padGetStickPos(&player[i], 1);
@@ -297,13 +385,15 @@ int main(int argc, char **argv) {
             }
         }
         if (slow) {
-            printf("\x1b[24;1H\x1b[36mLog\x1b[0m (" LOG_PATH ")" EOL);
+            printf("\x1b[26;1H\x1b[36mLog\x1b[0m (" LOG_PATH ")" EOL);
             printLogTail();
-            printf(EOL "\x1b[33mHold - and press:  X start/stop  Y start with Switch  A view" EOL "                  B controller menu  L motion test  + exit\x1b[0m\x1b[K");
+            printf(EOL "\x1b[33mHold - and press:  X start/stop  Y start with Switch  A view  + exit" EOL
+                "  ZL Joy-Con use  ZR find Joy-Con 2  B controller menu" EOL "  L motion test  R rumble test\x1b[0m\x1b[K");
         }
         frame++;
         consoleUpdate(NULL);
     }
+    remove(RUMBLE_PATH);
     remove(PROBE_PATH); // anders begint de test later midden in een game
     if (R_SUCCEEDED(rc_shell)) pmshellExit();
     if (R_SUCCEEDED(rc_dmnt)) pmdmntExit();

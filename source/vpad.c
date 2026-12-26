@@ -6,6 +6,8 @@ _Static_assert(NX_A == HidNpadButton_A && NX_DOWN == HidNpadButton_Down && NX_MI
 _Static_assert(NX_LEFT_SL == HidNpadButton_LeftSL && NX_RIGHT_SR == HidNpadButton_RightSR, "knoppen");
 _Static_assert(NX_HOME == HiddbgNpadButton_Home && NX_CAPTURE == HiddbgNpadButton_Capture, "knoppen");
 
+#define RC_DETACHED 0x1c24ca // HOS heeft de virtuele controller zelf weggehaald, bijvoorbeeld bij het starten van een game
+
 enum { Slot_L = JC2_LEFT, Slot_R = JC2_RIGHT, Slot_Pro, Slot_Count };
 
 static alignas(0x1000) u8 g_workmem[0x1000];
@@ -20,7 +22,8 @@ static double g_angle[JC2_SIDES][3]; // opgetelde draaiing in omwentelingen
 static u64 g_ticked, g_probe_start, g_fresh[JC2_SIDES];
 static Thread g_thread;
 static volatile bool g_run;
-static struct { bool attached; HiddbgHdlsHandle handle; Result last; } g_slot[Slot_Count];
+static volatile u32 g_attach_count;
+static struct { bool attached; HiddbgHdlsHandle handle; Result last; u64 lost; } g_slot[Slot_Count];
 
 static void motionThread(void *arg);
 
@@ -63,10 +66,15 @@ static void slotUpdate(int slot, bool wanted, const HiddbgHdlsState *state) {
             g_slot[slot].attached = false;
         }
         g_slot[slot].last = 0;
+        g_slot[slot].lost = 0;
         return;
     }
     if (!g_slot[slot].attached) {
-        if (R_FAILED(g_slot[slot].last)) return; // niet bij elk report opnieuw proberen
+        if (g_slot[slot].lost) {
+            // Net als een echte controller: terugkomen bij een druk op een knop, en niet vaker dan eens per seconde
+            if (!state->buttons || armTicksToNs(armGetSystemTick() - g_slot[slot].lost) < 1000000000ull) return;
+            g_slot[slot].lost = armGetSystemTick();
+        } else if (R_FAILED(g_slot[slot].last)) return; // niet bij elk report opnieuw proberen
         HiddbgHdlsDeviceInfo info = {
             .deviceType = slot == Slot_Pro ? HidDeviceType_FullKey3 : slot == Slot_L ? HidDeviceType_JoyLeft2 : HidDeviceType_JoyRight1,
             .npadInterfaceType = HidNpadInterfaceType_Bluetooth,
@@ -79,10 +87,18 @@ static void slotUpdate(int slot, bool wanted, const HiddbgHdlsState *state) {
         logf_("virtual controller %d added: 0x%x", slot, rc);
         if (R_FAILED(rc)) return;
         g_slot[slot].attached = true;
+        g_attach_count++;
+        g_slot[slot].lost = 0;
     }
     Result rc = hiddbgSetHdlsState(g_slot[slot].handle, state);
     if (rc != g_slot[slot].last) logf_("hiddbgSetHdlsState %d: 0x%x", slot, rc);
     g_slot[slot].last = rc;
+    if (rc == RC_DETACHED) {
+        logf_("virtual controller %d was removed by the Switch, press a button to bring it back", slot);
+        g_slot[slot].attached = false;
+        g_slot[slot].lost = armGetSystemTick();
+        return;
+    }
 
     // HOS wist volgens de documentatie SL en SR uit virtuele controllers; een keer nakijken wat er overblijft
     static bool checked;
@@ -168,6 +184,20 @@ bool vpadStartProbe(void) {
     mutexUnlock(&g_lock);
     return any;
 }
+
+u8 vpadPlayerLeds(Jc2Side side) {
+    static HiddbgHdlsStateList list;
+    u8 leds = 0;
+    mutexLock(&g_lock);
+    const int slot = g_mode == VpadMode_Pro ? Slot_Pro : (int)side;
+    if (g_ready && g_slot[slot].attached && R_SUCCEEDED(hiddbgDumpHdlsStates(g_session, &list)))
+        for (int i = 0; i < list.total_entries && i < 16; i++)
+            if (list.entries[i].handle.handle == g_slot[slot].handle.handle) leds = list.entries[i].state.indicator;
+    mutexUnlock(&g_lock);
+    return leds & 0x0F;
+}
+
+u32 vpadAttachCount(void) { return g_attach_count; }
 
 bool vpadProbing(void) { return g_probe_start != 0; }
 

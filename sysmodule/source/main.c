@@ -5,6 +5,9 @@
 #include <switch.h>
 #include "ble_link.h"
 #include "log.h"
+#include "players.h"
+#include "power.h"
+#include "rumble.h"
 #include "vpad.h"
 
 u32 __nx_applet_type = AppletType_None;
@@ -61,6 +64,19 @@ static void writeStatus(void) {
     strcpy(last, text);
 }
 
+// Vragen van de app en de overlay, die elk een bestand neerzetten
+static bool asked(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && remove(path) == 0;
+}
+
+static JoyUse readUse(void) {
+    char text[8] = "";
+    FILE *f = fopen(USE_PATH, "r");
+    if (f) { if (!fgets(text, sizeof(text), f)) text[0] = 0; fclose(f); }
+    return text[0] != 's' ? JoyUse_Auto : text[1] == 'i' ? JoyUse_Single : JoyUse_System;
+}
+
 // Bewegingstest van de app: die leest mee wat games te zien krijgen, en legt de uitkomst vast in MOTION_PATH
 static void handleMotionFiles(void) {
     static bool probing;
@@ -82,20 +98,6 @@ static void handleMotionFiles(void) {
     float scale = 1;
     if (fscanf(f, "%7s %f", mode, &scale) == 2 && scale > -100 && scale < 100) vpadSetMotionField(mode[0] == 'r' ? MotionField_Rate : MotionField_Angle, scale);
     fclose(f);
-}
-
-// Een open BLE-verbinding maakt de Switch vlak na het slapen weer wakker; daarom wordt die eerst verbroken.
-// Elk verzoek moet bevestigd worden, anders blijft de console hangen bij het slapen.
-static void handlePower(PscPmModule *pm) {
-    PscPmState state;
-    u32 flags;
-    if (R_FAILED(pscPmModuleGetRequest(pm, &state, &flags))) return;
-    if (state == PscPmState_Awake) {
-        linkPause(false);
-    } else if (state == PscPmState_ReadySleep || state == PscPmState_ReadyShutdown) {
-        if (!linkPause(true)) logf_("sleep: disconnecting took too long");
-    }
-    pscPmModuleAcknowledge(pm, state);
 }
 
 int main(int argc, char **argv) {
@@ -125,13 +127,23 @@ int main(int argc, char **argv) {
     if (R_SUCCEEDED(vpadInit())) {
         if (R_SUCCEEDED(linkInit(true))) {
             struct stat st;
+            remove(RUMBLE_PATH);
+            remove(SEARCH_PATH);
+            remove(DROP_PATH);
+            playersSetUse(readUse());
+            rumbleInit();
             while (stat(STOP_PATH, &st) != 0) {
                 vpadSetMode(stat(PRO_PATH, &st) == 0 ? VpadMode_Pro : VpadMode_JoyCon);
                 handleMotionFiles();
                 writeStatus();
+                playersSetUse(readUse());
+                if (asked(RUMBLE_PATH)) { logf_("rumble test"); rumbleTest(); }
+                if (asked(SEARCH_PATH)) { logf_("search requested"); linkRequestSearch(); }
+                if (asked(DROP_PATH)) { logf_("disconnect requested"); linkRequestDrop(); }
                 if (!pm_ok) svcSleepThread(1000000000ll);
                 else if (R_SUCCEEDED(eventWait(&pm.event, 1000000000ull))) handlePower(&pm);
             }
+            rumbleExit();
             linkExit(); // eerst de invoer stoppen, dan pas de virtuele controller weghalen
         }
         vpadExit();

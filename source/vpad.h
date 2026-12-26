@@ -25,3 +25,5 @@ VpadMode vpadGetMode(void);
 void     vpadSetMotionField(MotionField field, float scale);
 bool     vpadStartProbe(void); // testbeweging op alle virtuele controllers; onwaar als er geen is
 bool     vpadProbing(void);
+u32      vpadAttachCount(void); // telt op bij elke nieuwe virtuele controller
+u8       vpadPlayerLeds(Jc2Side side); // spelerlampjes die HOS bij deze helft wil zien (een bit per lampje), 0 = onbekend

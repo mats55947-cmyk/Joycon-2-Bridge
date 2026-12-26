@@ -19,9 +19,13 @@ typedef struct {
 Result linkInit(bool background);
 void   linkExit(void);
 void   linkGet(Jc2Side side, LinkInfo *out);
-// Verbreekt alles en gaat weer zoeken (een tweede erbij kan alleen door samen te koppelen, zie searchRound).
+// Verbreekt alles en gaat weer zoeken.
 void   linkRequestDrop(void);
+// Opnieuw snel zoeken; is er al een verbonden, dan wordt de andere erbij gezocht.
+void   linkRequestSearch(void);
 // Verbreekt alles en stopt met zoeken (voor de slaapstand), of gaat weer verder. Wacht tot het gebeurd is; waar = gelukt.
 bool   linkPause(bool pause);
+// Laat een Joy-Con trillen, sterkte 0..1. Moet herhaald worden zolang het trillen duurt.
+void   linkRumble(Jc2Side side, float low, float high);
 const char *linkActivity(void);
 u32    linkBatteryLevel(u16 millivolt); // 0-4

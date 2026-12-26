@@ -1,6 +1,7 @@
 #include "ble_link.h"
 #include "log.h"
 #include "vpad.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,11 +12,24 @@ static const u8 UUID_INPUT[16]    = { 0xab,0x7d,0xe9,0xbe,0x89,0xfe,0x49,0xad,0x
 static const u8 UUID_COMMAND[16]  = { 0x64,0x9d,0x4a,0xc9,0x8e,0xb7,0x4e,0x6c,0xaf,0x44,0x1e,0xa5,0x4f,0xe5,0xf0,0x05 };
 static const u8 UUID_RESPONSE[16] = { 0xc7,0x65,0xa9,0x61,0xd9,0xd8,0x4d,0x36,0xa2,0x0a,0x53,0x15,0xb1,0x11,0x83,0x6a };
 
+static const u8 UUID_RUMBLE[JC2_SIDES][16] = {
+    { 0x28,0x93,0x26,0xcb,0xa4,0x71,0x48,0x5d,0xa8,0xf4,0x24,0x0c,0x14,0xf1,0x82,0x41 },
+    { 0xfa,0x19,0xb0,0xfb,0xcd,0x1f,0x46,0xa7,0x84,0xa1,0xbb,0xb0,0x9e,0x00,0xc1,0x49 },
+};
+
 #define INVALID_CONN 0xFFFFFFFFu
 #define MAX_ATTR 32
 #define CONTROLLER_APPLET_ID 0x0100000000001003ull // het scherm "Houvast/volgorde wijzigen"
 // Zelfde waarde als BtdrvGattOperationType_Notification, die in oudere libnx-uitgaven nog ontbreekt
 #define GATT_OP_NOTIFICATION 4
+
+// Adres van een characteristic. Bewust niet via de btdev-objecten van libnx: die weigeren een actie op grond van
+// een 'properties'-veld dat op firmware 22.5.0 niet klopt (fout 0x41671).
+typedef struct {
+    u32 conn;
+    u16 handle;
+    BtdrvGattId service, id;
+} GattChar;
 
 typedef struct {
     LinkInfo info;
@@ -28,6 +42,11 @@ typedef struct {
     bool stick_seen;
     Jc2Motion motion;
     u32 motion_reports;
+    GattChar cmd, rumble;
+    u8 rumble_counter, leds;
+    u32 rate_reports; // stand bij de vorige meting
+    u64 rate_since;
+    u16 ce_length;
     u64 combo_since, last_input;
 } Device;
 
@@ -42,21 +61,17 @@ static bool g_scan_refused;
 static bool g_we_restarted; // het zoeken van het controllermenu is door ons hervat
 static bool g_sys;          // systeemroute (btm) in plaats van de app-route (btm:u)
 static bool g_route_proven; // er is al eens invoer ontvangen, dus niet meer van route wisselen
-static u64 g_fast_until;    // tot dan (systeemtikken) zonder pauzes zoeken
+static struct { bool ok; BtdrvAddress addr; } g_known[JC2_SIDES]; // laatst gebruikte Joy-Con 2 per kant
+static volatile u64 g_rejoin_until; // tot dan de ontbrekende Joy-Con blijven roepen terwijl de andere verbonden is
+static u64 g_rejoin_next, g_rejoin_deadline;
+static int g_last_failed = -1; // die komt de volgende keer als tweede aan de beurt
+static volatile u64 g_fast_until;    // tot dan (systeemtikken) zonder pauzes zoeken
 static volatile u32 g_op_count, g_op_result, g_op_conn;
 static volatile bool g_adv_seen;
 static const char *volatile g_activity = "starting";
 
-// Adres van een characteristic. Bewust niet via de btdev-objecten van libnx: die weigeren een actie op grond van
-// een 'properties'-veld dat op firmware 22.5.0 niet klopt (fout 0x41671).
-typedef struct {
-    u32 conn;
-    u16 handle;
-    BtdrvGattId service, id;
-} GattChar;
-
 // Indeling van de eerst verbonden Joy-Con. Links en rechts zijn hierin gelijk, dus connectRaw kan hem hergebruiken.
-static struct { bool valid; GattChar input, cmd, resp; BtdrvGattAttributeUuid cccd; } g_layout;
+static struct { bool valid; GattChar input, cmd, resp, rumble; BtdrvGattAttributeUuid cccd; } g_layout;
 
 // Dezelfde BLE-functies zijn op twee manieren te bereiken: btm:u is voor apps en houdt bij welke app op de voorgrond is,
 // btm is voor het systeem zelf en dus de logische keuze voor een achtergrondproces.
@@ -81,6 +96,10 @@ static void sleepMs(s64 ms) { svcSleepThread(ms * 1000000ll); }
 static const char *sideName(Jc2Side s) { return s == JC2_LEFT ? "L" : "R"; }
 const char *linkActivity(void) { return g_activity; }
 void linkRequestDrop(void) { g_drop_request = true; }
+
+static void searchFast(void) { g_fast_until = armGetSystemTick() + armNsToTicks(900ull * 1000000000ull); }
+static void rejoinSoon(void) { g_rejoin_until = armGetSystemTick() + armNsToTicks(120ull * 1000000000ull); }
+void linkRequestSearch(void) { searchFast(); rejoinSoon(); }
 
 void linkGet(Jc2Side side, LinkInfo *out) {
     mutexLock(&g_lock);
@@ -151,6 +170,12 @@ static void onInput(Jc2Side side, const u8 *data, size_t size) {
 }
 
 static void onOperation(const BtdrvBleClientGattOperationInfo *op) {
+    // Trilpakketten gaan los van de rest; hun bevestiging mag niet voor die van een commando worden aangezien
+    if (op->unk_x8 != GATT_OP_NOTIFICATION && (uuidIs(&op->uuid1, UUID_RUMBLE[0]) || uuidIs(&op->uuid1, UUID_RUMBLE[1]))) {
+        static u32 rumble_errors;
+        if (op->unk_x0 != 0 && rumble_errors++ < 5) logf_("rumble write failed: %u", op->unk_x0);
+        return;
+    }
     static u32 logged;
     if (logged < 60 && !(op->unk_x8 == GATT_OP_NOTIFICATION && uuidIs(&op->uuid1, UUID_INPUT))) {
         logged++;
@@ -234,12 +259,7 @@ static int connectedCount(void) {
     return n;
 }
 
-static void dropDevice(Jc2Side side, const char *why) {
-    // Genoeg om te zien of de Joy-Con stil viel, of dat HOS een werkende verbinding verbrak
-    const Device *d = &g_dev[side];
-    if (d->last_input) logf_("Joy-Con 2 (%s) disconnected: %s (%u reports, last one %lu ms ago, battery %u mV, controller menu %s)", sideName(side), why,
-        d->info.reports, (unsigned long)(armTicksToNs(armGetSystemTick() - d->last_input) / 1000000), d->info.report.battery_mv, menuOpen() ? "open" : "closed");
-    else logf_("Joy-Con 2 (%s) disconnected: %s", sideName(side), why);
+static void clearDevice(Jc2Side side) {
     mutexLock(&g_lock);
     memset(&g_dev[side], 0, sizeof(g_dev[side]));
     g_dev[side].conn = INVALID_CONN;
@@ -247,11 +267,62 @@ static void dropDevice(Jc2Side side, const char *why) {
     mutexUnlock(&g_lock);
 }
 
+static void dropDevice(Jc2Side side, const char *why) {
+    // Genoeg om te zien of de Joy-Con stil viel, of dat HOS een werkende verbinding verbrak
+    const Device *d = &g_dev[side];
+    if (d->last_input) logf_("Joy-Con 2 (%s) disconnected: %s (%u reports, last one %lu ms ago, battery %u mV, controller menu %s)", sideName(side), why,
+        d->info.reports, (unsigned long)(armTicksToNs(armGetSystemTick() - d->last_input) / 1000000), d->info.report.battery_mv, menuOpen() ? "open" : "closed");
+    else logf_("Joy-Con 2 (%s) disconnected: %s", sideName(side), why);
+    clearDevice(side);
+}
+
+// ---- onthouden Joy-Cons: een bekend adres is te roepen zonder te zoeken, dus ook als de andere al verbonden is
+
+static void loadKnown(void) {
+    FILE *f = fopen(KNOWN_PATH, "r");
+    if (!f) return;
+    char name;
+    unsigned a[6];
+    while (fscanf(f, " %c %2x:%2x:%2x:%2x:%2x:%2x", &name, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 7) {
+        const Jc2Side s = name == 'L' ? JC2_LEFT : JC2_RIGHT;
+        for (int i = 0; i < 6; i++) g_known[s].addr.address[i] = a[i];
+        g_known[s].ok = true;
+    }
+    fclose(f);
+    logf_("known Joy-Con 2: %s%s", g_known[JC2_LEFT].ok ? "L " : "", g_known[JC2_RIGHT].ok ? "R" : "");
+}
+
+static void saveKnown(void) {
+    static BtdrvAddress saved[JC2_SIDES];
+    if (!memcmp(&saved[0], &g_known[0].addr, sizeof(saved[0])) && !memcmp(&saved[1], &g_known[1].addr, sizeof(saved[1]))) return;
+    FILE *f = fopen(KNOWN_PATH, "w");
+    if (!f) return;
+    for (int s = 0; s < JC2_SIDES; s++) {
+        const u8 *a = g_known[s].addr.address;
+        if (g_known[s].ok) fprintf(f, "%s %02x:%02x:%02x:%02x:%02x:%02x\n", sideName(s), a[0], a[1], a[2], a[3], a[4], a[5]);
+        saved[s] = g_known[s].addr;
+    }
+    fclose(f);
+}
+
+static void remember(Jc2Side side, BtdrvAddress addr) {
+    g_known[side].addr = addr;
+    g_known[side].ok = true;
+}
+
+// Kan een oproep van net nog alsnog beantwoord zijn? Dan mag er niet gezocht worden; adoptOpen neemt hem over.
+static bool knownOpen(void) {
+    u32 conn;
+    for (int s = 0; s < JC2_SIDES; s++) if (g_known[s].ok && isConnected(&g_known[s].addr, &conn)) return true;
+    return false;
+}
+
 static bool scanFor(Jc2Side side, BtdrvAddress *out, u32 ms, bool retry) {
     static BtdrvBleScanResult results[10];
     static Result last_start = 1, last_get = 1;
     BtdrvBleAdvertisePacketParameter param = { .company_id = JC2_COMPANY_ID };
     jc2_scan_pattern(side, param.pattern_data);
+    if (knownOpen()) return false;
 
     Result rc = bleStartScan(param);
     for (int i = 0; retry && R_FAILED(rc) && i < 20 && active(); i++) { sleepMs(100); rc = bleStartScan(param); }
@@ -266,6 +337,7 @@ static bool scanFor(Jc2Side side, BtdrvAddress *out, u32 ms, bool retry) {
     static BtdrvAddress last_logged;
     for (u32 t = 0; t < ms && active() && !found; t += 200) {
         sleepMs(200);
+        if (knownOpen()) break;
         u8 total = 0;
         rc = bleScanResults(results, 10, &total);
         static u32 get_logs;
@@ -391,6 +463,36 @@ static void configure(Jc2Side side, const GattChar *c) {
 
 static bool bringUp(Jc2Side side, const BtdrvAddress *addr, u32 conn);
 
+// Standaard de instelling die op firmware 22.5.0 bewezen goed werkt. Krijgt op nieuwere firmware (gezien op 23.0.1) de ene
+// Joy-Con bijna alle radiotijd en de andere bijna niets, dan een beurt van beperkte lengte per 15 ms (in stappen van
+// 0,625 ms). Gemeten en opgelost door SleepyDarlin, issue 1 op GitHub.
+static void setRadioTime(Jc2Side side, u16 ce_length) {
+    if (!g_btdrv_ok) return;
+    const BtdrvBleConnectionParameter p = { .min_conn_interval = ce_length ? 12 : 8, .max_conn_interval = 12,
+        .min_ce_length = ce_length, .max_ce_length = ce_length, .supervision_tout = 300 };
+    const Result rc = btdrvSetBleConnectionParameter(g_dev[side].addr, &p, false);
+    static u32 logged;
+    if (logged++ < 20) logf_("radio time %s: %u, 0x%x", sideName(side), ce_length, rc);
+    g_dev[side].ce_length = ce_length;
+}
+
+// Af en toe nakijken of beide Joy-Cons genoeg reports sturen (normaal zo'n 66 per seconde)
+static void checkRate(Jc2Side side) {
+    Device *d = &g_dev[side];
+    const u64 now = armGetSystemTick(), ns = armTicksToNs(now - d->rate_since);
+    if (d->rate_since && ns < 3000000000ull) return;
+    mutexLock(&g_lock);
+    const u32 reports = d->info.reports, rate = d->rate_since ? (u32)((reports - d->rate_reports) * 1000000000ull / ns) : 66;
+    d->rate_reports = reports;
+    d->rate_since = now;
+    mutexUnlock(&g_lock);
+    if (rate >= 50 && rate <= 130) return;
+    if (armTicksToNs(now - d->last_input) > 500000000ull) return; // helemaal stil: dan valt hij weg, daar helpt dit niet tegen
+    static u32 logged;
+    if (logged++ < 20) logf_("Joy-Con 2 (%s) sends %u reports per second, adjusting", sideName(side), rate);
+    setRadioTime(side, d->ce_length == 4 ? 6 : 4);
+}
+
 static bool setupDevice(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
     static BtmGattService services[MAX_ATTR];
     static BtmGattCharacteristic chars[MAX_ATTR];
@@ -411,13 +513,13 @@ static bool setupDevice(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
     if (si < 0) return false;
     logHex("service", &services[si], sizeof(services[si]));
 
-    GattChar input = {0}, cmd = {0}, resp = {0};
+    GattChar input = {0}, cmd = {0}, resp = {0}, rumble = {0};
     Result rc = bleCharacteristics(conn, services[si].handle, chars, MAX_ATTR, &total);
     for (int i = 0; R_SUCCEEDED(rc) && i < total && i < MAX_ATTR; i++) {
         GattChar *c = uuidIs(&chars[i].uuid, UUID_INPUT) ? &input : uuidIs(&chars[i].uuid, UUID_COMMAND) ? &cmd :
-                      uuidIs(&chars[i].uuid, UUID_RESPONSE) ? &resp : NULL;
+                      uuidIs(&chars[i].uuid, UUID_RESPONSE) ? &resp : uuidIs(&chars[i].uuid, UUID_RUMBLE[side]) ? &rumble : NULL;
         if (!c) continue;
-        logHex(c == &input ? "input" : c == &cmd ? "command" : "response", &chars[i], sizeof(chars[i]));
+        logHex(c == &input ? "input" : c == &cmd ? "command" : c == &rumble ? "rumble" : "response", &chars[i], sizeof(chars[i]));
         *c = (GattChar){ .conn = conn, .handle = chars[i].handle,
             .service = { .instance_id = (u8)services[si].instance_id, .uuid = services[si].uuid },
             .id = { .instance_id = (u8)chars[i].instance_id, .uuid = chars[i].uuid } };
@@ -427,6 +529,7 @@ static bool setupDevice(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
     g_layout.input = input;
     g_layout.cmd = cmd;
     g_layout.resp = resp;
+    g_layout.rumble = rumble;
     g_layout.valid = cmd.handle && resp.handle;
     return bringUp(side, addr, conn);
 }
@@ -435,6 +538,19 @@ static bool bringUp(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
     const bool raw = g_dev[side].raw;
     GattChar input = g_layout.input, cmd = g_layout.cmd, resp = g_layout.resp;
     input.conn = cmd.conn = resp.conn = conn;
+
+    // Alleen het UUID van het trillen verschilt tussen links en rechts; de rauwe route kent alleen dat van de eerste
+    GattChar rumble = g_layout.rumble;
+    rumble.conn = conn;
+    if (rumble.handle && !uuidIs(&rumble.id.uuid, UUID_RUMBLE[side])) {
+        const bool reversed = rumble.id.uuid.uuid[0] == UUID_RUMBLE[!side][15];
+        for (int i = 0; i < 16; i++) rumble.id.uuid.uuid[i] = UUID_RUMBLE[side][reversed ? 15 - i : i];
+    }
+    mutexLock(&g_lock);
+    g_dev[side].cmd = cmd;
+    g_dev[side].rumble = rumble;
+    g_dev[side].leds = 0x01; // zie configure
+    mutexUnlock(&g_lock);
 
     // Een volledig report is 63 bytes; de standaard-MTU laat er 20 door (genoeg voor knoppen en sticks)
     u16 mtu = 0;
@@ -446,10 +562,7 @@ static bool bringUp(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
     }
     logf_("MTU: 0x%x, now %u", rc, mtu);
 
-    if (g_btdrv_ok) { // 10-15 ms interval, 3 s time-out; lukt het niet, dan werkt het alleen trager
-        const BtdrvBleConnectionParameter p = { .min_conn_interval = 8, .max_conn_interval = 12, .supervision_tout = 300 };
-        logf_("connection interval: 0x%x", btdrvSetBleConnectionParameter(*addr, &p, false));
-    }
+    setRadioTime(side, 0);
 
     // Zonder dit pad levert HOS de meldingen van deze service niet bij ons af
     const BtmBleDataPath path = { .unk_x0 = 0, .uuid = input.service.uuid };
@@ -475,8 +588,6 @@ static bool bringUp(Jc2Side side, const BtdrvAddress *addr, u32 conn) {
 }
 
 static void beginDevice(Jc2Side side, BtdrvAddress addr) {
-    logf_("Joy-Con 2 (%s) found: %02x:%02x:%02x:%02x:%02x:%02x", sideName(side), addr.address[0], addr.address[1],
-        addr.address[2], addr.address[3], addr.address[4], addr.address[5]);
     g_activity = "connecting";
     mutexLock(&g_lock);
     memset(&g_dev[side], 0, sizeof(g_dev[side]));
@@ -505,11 +616,11 @@ static bool waitConnected(Jc2Side side, u32 ms) {
     return false;
 }
 
-static bool connectFirst(Jc2Side side, BtdrvAddress addr) {
+static bool connectFirst(Jc2Side side, BtdrvAddress addr, u32 ms) {
     beginDevice(side, addr);
     const Result rc = bleConnect(addr);
-    logf_("connect via %s: 0x%x", g_sys ? "btm" : "btm:u", rc);
-    if (R_SUCCEEDED(rc) && waitConnected(side, 10000)) return true;
+    logf_("connect %s via %s: 0x%x", sideName(side), g_sys ? "btm" : "btm:u", rc);
+    if (R_SUCCEEDED(rc) && waitConnected(side, ms)) return true;
     dropDevice(side, "connecting failed");
     return false;
 }
@@ -586,6 +697,9 @@ static void finishDevice(Jc2Side side) {
     mutexUnlock(&g_lock);
     g_route_proven = true;
     logf_("Joy-Con 2 (%s) ready", sideName(side));
+    remember(side, addr);
+    saveKnown();
+    rejoinSoon();
 }
 
 static void kickRadio(void) {
@@ -596,8 +710,6 @@ static void kickRadio(void) {
     logf_("btdrvEnableBle: 0x%x", btdrvEnableBle());
     for (int i = 0; i < 80 && active(); i++) sleepMs(100);
 }
-
-static void searchFast(void) { g_fast_until = armGetSystemTick() + armNsToTicks(180ull * 1000000000ull); }
 
 // Alleen als de huidige route het zoeken zelf weigert: op firmware 22.5.0 werkt btm, terwijl btm:u vanaf de achtergrond wel
 // verbindt maar de MTU weigert (0x5528f), en dan komt er geen invoer binnen.
@@ -610,6 +722,24 @@ static void disconnectAll(const char *why) {
     for (int s = 0; s < JC2_SIDES; s++) {
         disconnectDevice(s);
         if (g_dev[s].info.state != Link_None) dropDevice(s, why);
+    }
+}
+
+// Voor de slaapstand: pas verder als de verbindingen echt weg zijn, want verbreken loopt na de aanvraag nog even door
+static void disconnectForSleep(void) {
+    BtdrvAddress addr[JC2_SIDES];
+    bool wait[JC2_SIDES];
+    for (int s = 0; s < JC2_SIDES; s++) {
+        addr[s] = g_dev[s].addr;
+        wait[s] = g_dev[s].conn != INVALID_CONN;
+    }
+    disconnectAll("sleep");
+    u32 conn;
+    for (int t = 0; t < 1500; t += 50) {
+        bool busy = false;
+        for (int s = 0; s < JC2_SIDES; s++) busy |= wait[s] && isConnected(&addr[s], &conn);
+        if (!busy) return;
+        sleepMs(50);
     }
 }
 
@@ -663,31 +793,119 @@ static bool searchRound(void) {
         const Jc2Side side = next;
         next = side == JC2_LEFT ? JC2_RIGHT : JC2_LEFT;
         found[side] = scanFor(side, &addr[side], 3000, took_radio);
+        if (found[side]) remember(side, addr[side]);
     }
     const bool any = found[0] || found[1];
     if (any && active()) {
-        const Jc2Side first = found[JC2_LEFT] ? JC2_LEFT : JC2_RIGHT, other = first == JC2_LEFT ? JC2_RIGHT : JC2_LEFT;
+        Jc2Side first = found[JC2_LEFT] ? JC2_LEFT : JC2_RIGHT, other = first == JC2_LEFT ? JC2_RIGHT : JC2_LEFT;
         logf_("%s found, still looking for %s", sideName(first), sideName(other));
         g_activity = "one found, hold SYNC on the second one (or wait)";
-        found[other] = scanFor(other, &addr[other], 8000, true);
+        // Een bekende kan er later nog bij (zie rejoin); alleen een nieuwe moet nu gevonden worden
+        found[other] = scanFor(other, &addr[other], g_known[other].ok ? 2500 : 8000, true);
+        if (found[other]) remember(other, addr[other]);
         logf_("second one %s", found[other] ? "found too" : "not found, continuing with one");
-        if (active() && connectFirst(first, addr[first])) finishDevice(first);
+        if (found[other] && g_last_failed == (int)first) { const Jc2Side t = first; first = other; other = t; }
+        g_last_failed = -1;
+        if (active() && connectFirst(first, addr[first], 10000)) finishDevice(first);
+        else if (active()) g_last_failed = first;
         if (found[other] && active()) {
-            // Is de eerste mislukt, dan is dit gewoon de enige
+            // Is de eerste mislukt, dan is dit gewoon de enige. Hij wacht in de Bluetooth-stack op zijn beurt tot die de
+            // eerste opgeeft, na zo'n 17 seconden (gezien op firmware 22.5.0). Daarna krijgt de eerste via rejoin een nieuwe kans.
             const bool alone = g_dev[first].info.state != Link_Ready;
-            if (alone ? connectFirst(other, addr[other]) : connectSecond(other, addr[other])) finishDevice(other);
+            if (alone ? connectFirst(other, addr[other], 15000) : connectSecond(other, addr[other])) finishDevice(other);
         }
     }
     if (took_radio) menuGiveBack();
     return any;
 }
 
+// Staat er nog een verbinding open van een eerdere poging of een vorige start? Dan die gebruiken: zoeken mag dan niet.
+static bool adoptOpen(void) {
+    bool any = false;
+    for (int s = 0; s < JC2_SIDES && active(); s++) {
+        u32 conn;
+        if (g_dev[s].info.state != Link_None || !g_known[s].ok || !isConnected(&g_known[s].addr, &conn)) continue;
+        logf_("%s is still connected, using that", sideName(s));
+        beginDevice(s, g_known[s].addr);
+        connectedAs(s, conn, false);
+        finishDevice(s);
+        any = true;
+    }
+    return any;
+}
+
+// Een van de twee is verbonden: de andere op zijn bekende adres blijven roepen, zonder te zoeken en zonder te wachten.
+// Een tijdje na elke verandering, en zolang het controllermenu open is.
+static void rejoin(void) {
+    static bool took_radio;
+    static u32 logged;
+    const Jc2Side side = g_dev[JC2_LEFT].info.state == Link_Ready ? JC2_RIGHT : JC2_LEFT, other = side == JC2_LEFT ? JC2_RIGHT : JC2_LEFT;
+    const LinkState state = g_dev[side].info.state;
+    const u64 now = armGetSystemTick();
+    if (g_dev[other].info.state != Link_Ready || state == Link_Ready || !g_known[side].ok) return;
+    u32 conn;
+    if (state == Link_Connecting) {
+        const bool there = isConnected(&g_dev[side].addr, &conn);
+        if (!there && now < g_rejoin_deadline) return;
+        if (there) { connectedAs(side, conn, false); finishDevice(side); }
+        else clearDevice(side);
+        g_rejoin_next = armGetSystemTick() + armNsToTicks(3000000000ull);
+        if (took_radio) menuGiveBack();
+        took_radio = false;
+        return;
+    }
+    if (now < g_rejoin_next || (now > g_rejoin_until && !menuOpen())) return;
+    g_rejoin_next = now + armNsToTicks(3000000000ull);
+    if (isConnected(&g_known[side].addr, &conn)) { // een vorige oproep is alsnog beantwoord
+        beginDevice(side, g_known[side].addr);
+        connectedAs(side, conn, false);
+        finishDevice(side);
+        return;
+    }
+    took_radio = menuTakeRadio();
+    const Result rc = bleConnect(g_known[side].addr);
+    if (logged++ < 30) logf_("calling %s while %s is connected: 0x%x", sideName(side), sideName(other), rc);
+    if (R_SUCCEEDED(rc)) {
+        beginDevice(side, g_known[side].addr);
+        g_rejoin_deadline = now + armNsToTicks(18000000000ull); // iets langer dan de stack het zelf volhoudt
+    } else if (took_radio) {
+        menuGiveBack();
+        took_radio = false;
+    }
+}
+
+// De spelerlampjes op de Joy-Con gelijk houden met de speler die HOS eraan geeft
+static void updateLeds(Jc2Side side) {
+    const u8 leds = vpadPlayerLeds(side);
+    if (!leds || leds == g_dev[side].leds || !g_dev[side].cmd.handle) return;
+    g_dev[side].leds = leds; // ook als het mislukt niet blijven proberen
+    u8 cmd[24], resp[0x100];
+    const u8 data[8] = { leds };
+    const GattChar c = g_dev[side].cmd;
+    command(side, &c, cmd, jc2_build_command(cmd, sizeof(cmd), 0x09, 0x07, data, 8), resp, sizeof(resp));
+}
+
+void linkRumble(Jc2Side side, float low, float high) {
+    mutexLock(&g_lock);
+    Device *d = &g_dev[side];
+    const bool ok = d->info.state == Link_Ready && d->rumble.handle;
+    const GattChar c = d->rumble;
+    const u8 counter = d->rumble_counter++;
+    mutexUnlock(&g_lock);
+    if (!ok) return;
+    u8 data[JC2_RUMBLE_SIZE];
+    jc2_build_rumble(data, counter, low, high);
+    const Result rc = btLeClientWriteCharacteristic(c.conn, true, &c.service, &c.id, data, sizeof(data), 0, false);
+    static u32 errors;
+    if (R_FAILED(rc) && errors++ < 5) logf_("rumble %s: 0x%x", sideName(side), rc);
+}
+
 static void linkThread(void *arg) {
-    int empty_scans = 0;
+    int empty_scans = 0, ticks = 0;
     searchFast();
     while (g_run) {
         if (g_pause) {
-            if (!g_paused) disconnectAll("sleep");
+            if (!g_paused) disconnectForSleep();
             g_activity = "paused (sleep)";
             g_drop_request = false;
             g_paused = true;
@@ -702,16 +920,26 @@ static void linkThread(void *arg) {
             if (connectedCount()) { disconnectAll("SL + SR held"); searchFast(); sleepMs(500); }
         }
         for (int s = 0; s < JC2_SIDES; s++) {
-            if (g_dev[s].info.state == Link_Ready && !stillThere(s)) { disconnectDevice(s); dropDevice(s, "connection lost"); searchFast(); }
+            if (g_dev[s].info.state == Link_Ready && !stillThere(s)) { disconnectDevice(s); dropDevice(s, "connection lost"); linkRequestSearch(); }
         }
         const int n = connectedCount();
         if (n > 0) {
-            g_activity = n == JC2_SIDES ? "both connected" : "connected";
+            rejoin();
+            const bool l = g_dev[JC2_LEFT].info.state == Link_Ready, r = g_dev[JC2_RIGHT].info.state == Link_Ready;
+            const bool calling = armGetSystemTick() < g_rejoin_until || menuOpen();
+            g_activity = l && r ? "both connected" : !calling || !g_known[l ? JC2_RIGHT : JC2_LEFT].ok ? "one connected" :
+                l ? "L connected, hold SYNC on R to add it" : "R connected, hold SYNC on L to add it";
+            for (int s = 0; s < JC2_SIDES; s++) {
+                if (g_dev[s].info.state != Link_Ready) continue;
+                checkRate(s);
+                if (ticks % 4 == s) updateLeds(s);
+            }
+            ticks++;
             sleepMs(250);
             continue;
         }
 
-        const bool found = searchRound();
+        const bool found = adoptOpen() || searchRound();
         empty_scans = found ? 0 : empty_scans + 1;
         if (found || !active()) continue;
         const bool menu = menuOpen();
@@ -723,7 +951,7 @@ static void linkThread(void *arg) {
         if (menu) {
             for (int i = 0; i < 50 && active(); i++) sleepMs(100); // gewone controllers ook een kans geven
         } else if (g_background && armGetSystemTick() > g_fast_until) {
-            // Na drie minuten rustiger zoeken, om andere controllers en de accu te ontzien; het menu openen telt direct
+            // Na een kwartier rustiger zoeken, om andere controllers en de accu te ontzien; het menu openen telt direct
             for (int i = 0; i < 80 && active() && !menuOpen(); i++) sleepMs(100);
         }
     }
@@ -747,6 +975,7 @@ static void closeServices(void) {
 
 Result linkInit(bool background) {
     g_background = background;
+    loadKnown();
     for (int s = 0; s < JC2_SIDES; s++) g_dev[s].conn = INVALID_CONN;
     Result rc = btInitialize();
     logf_("btInitialize: 0x%x", rc);

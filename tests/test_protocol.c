@@ -86,6 +86,9 @@ int main(void) {
     if (reports) printf("opname: %d reports, %d met beweging, gemiddeld |accel| = %.2f G\n", reports, motion, motion ? gsum / motion : 0);
     for (size_t k = 0; k < 0x10; k++) CHECK(!jc2_parse_report(b, k, &r));
 
+    // Trilpakket: heen en terug, tegen de bitindeling 10-10-10-10
+    uint8_t rp[JC2_RUMBLE_SIZE]; jc2_build_rumble(rp, 0x1F, 1, 0.5f); uint64_t bits = 0; for (int i = 0; i < 5; i++) bits |= (uint64_t)rp[2 + i] << (8 * i);
+    CHECK(rp[0] == 0 && rp[1] == 0x5F && (bits & 0x3FF) == 0x187 && (bits >> 10 & 0x3FF) == 14500 >> 6 && (bits >> 20 & 0x3FF) == 0x112 && bits >> 30 == 29000 >> 6);
     // Beweging: plat en stil, dan draaien om x
     Jc2Motion mo = {0}; float ac[3], ra[3]; Jc2Report q = { .accel = {0, 0, 4096}, .gyro = {-18, 3, 20}, .has_motion = true };
     for (int i = 0; i < 48 * 20; i++) motionUpdate(&mo, &q, ac, ra);

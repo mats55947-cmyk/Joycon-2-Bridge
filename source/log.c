@@ -1,6 +1,7 @@
 #include "log.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -20,22 +21,45 @@ void logInit(void) {
     g_start = armGetSystemTick();
 }
 
+static bool g_suspended;
+static char g_held[2048];
+static size_t g_held_size;
+
+static void writeOut(const char *text) {
+    // Per regel open en dicht: zo is het log compleet na een crash, en kan de app ondertussen meelezen
+    FILE *f = NULL;
+    for (int i = 0; i < 10 && !(f = fopen(LOG_PATH, "a")); i++) svcSleepThread(3000000ll); // de app leest misschien net
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
 void logf_(const char *fmt, ...) {
-    static char msg[400];
+    static char msg[400], line[440];
     mutexLock(&g_lock);
     if (g_lines++ < MAX_LINES) {
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(msg, sizeof(msg), fmt, ap);
         va_end(ap);
-        // Per regel open en dicht: zo is het log compleet na een crash, en kan de app ondertussen meelezen
         const u64 ms = armTicksToNs(armGetSystemTick() - g_start) / 1000000;
-        FILE *f = NULL;
-        for (int i = 0; i < 10 && !(f = fopen(LOG_PATH, "a")); i++) svcSleepThread(3000000ll); // de app leest misschien net
-        if (f) {
-            fprintf(f, "[%5lu.%03lu] %s\n", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000), msg);
-            fclose(f);
+        const size_t n = snprintf(line, sizeof(line), "[%5lu.%03lu] %s\n", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000), msg);
+        if (!g_suspended) writeOut(line);
+        else if (g_held_size + n < sizeof(g_held)) {
+            memcpy(g_held + g_held_size, line, n + 1);
+            g_held_size += n;
         }
+    }
+    mutexUnlock(&g_lock);
+}
+
+void logSuspend(bool on) {
+    mutexLock(&g_lock); // wacht ook tot een regel die nu geschreven wordt klaar is
+    g_suspended = on;
+    if (!on && g_held_size) {
+        writeOut(g_held);
+        g_held_size = 0;
     }
     mutexUnlock(&g_lock);
 }

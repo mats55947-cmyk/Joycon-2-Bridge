@@ -3,24 +3,14 @@
 #include <tesla.hpp>
 #include "control.h"
 
-struct Status { int state[2] = {0, 0}, battery[2] = {0, 0}; char activity[80] = ""; };
-
-static Status readStatus() {
-    Status s;
-    if (FILE *f = fopen(STATUS_PATH, "r")) {
-        if (fscanf(f, "%d %d %d %d ", &s.state[0], &s.battery[0], &s.state[1], &s.battery[1]) != 4 || !fgets(s.activity, sizeof(s.activity), f)) s = Status();
-        fclose(f);
-    }
-    return s;
-}
-
 class MainGui : public tsl::Gui {
     static constexpr int READY = 3; // Link_Ready
     static constexpr u64 STOP_TIMEOUT = 8'000'000'000ull;
 
     tsl::elm::ListItem *m_joycon[2] = {};
     tsl::elm::ToggleListItem *m_power = nullptr, *m_boot = nullptr;
-    Status m_status;
+    tsl::elm::ListItem *m_use = nullptr;
+    Status m_status = {};
     std::string m_text = "", m_error = "";
     bool m_running = false, m_pending = false, m_want = false;
     u64 m_since = 0;
@@ -47,17 +37,30 @@ class MainGui : public tsl::Gui {
 
     void refresh() {
         m_running = running();
-        m_status = m_running ? readStatus() : Status();
+        m_status = m_running ? readStatus() : Status{};
         if (!m_pending) m_text = !m_running ? (m_error.empty() ? "Turned off" : m_error.c_str()) : m_status.activity[0] ? m_status.activity : "Starting...";
         applyPower();
         for (int i = 0; i < 2; i++) {
-            static const char *const battery[] = { "Battery empty", "Battery low", "Battery half", "Battery good", "Battery full" };
-            const int s = m_status.state[i], b = m_status.battery[i];
-            m_joycon[i]->setValue(s == READY ? battery[b < 0 ? 0 : b > 4 ? 4 : b] : s ? "Connecting..." : "Not connected", s != READY);
+            const int s = m_status.state[i];
+            m_joycon[i]->setValue(s == READY ? batteryName(m_status.battery[i]) : s ? "Connecting..." : "Not connected", s != READY);
         }
+        static const char *const uses[] = { "Automatic", "Each sideways", "Switch decides" };
+        m_use->setValue(uses[readUse()]);
         // Alleen bij verschil: setState start de animatie opnieuw
         if (!m_pending && m_power->getState() != m_running) m_power->setState(m_running);
         if (m_boot->getState() != exists(BOOT_FLAG)) m_boot->setState(!m_boot->getState());
+    }
+
+    tsl::elm::ListItem *addAction(tsl::elm::List *list, const char *name, bool (*action)()) {
+        auto *item = new tsl::elm::ListItem(name);
+        item->setClickListener([this, action](u64 keys) {
+            if (!(keys & HidNpadButton_A)) return false;
+            const bool ok = action();
+            refresh();
+            return ok;
+        });
+        list->addItem(item);
+        return item;
     }
 
   public:
@@ -79,7 +82,11 @@ class MainGui : public tsl::Gui {
             r->drawString(m_text, false, x + 15, y + 26, 15, r->a(tsl::style::color::ColorDescription));
         }), 40);
 
+        addAction(list, "Find Joy-Con 2", [] { return touch(SEARCH_PATH); });
+        addAction(list, "Disconnect all", [] { return touch(DROP_PATH); });
+
         list->addItem(new tsl::elm::CategoryHeader("Settings"));
+        m_use = addAction(list, "Joy-Con use", [] { return nextUse(); });
         m_power = new tsl::elm::ToggleListItem("Joy-Con 2 Bridge", running());
         m_power->setStateChangedListener([this](bool on) {
             m_want = on;
