@@ -1,3 +1,6 @@
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/P8E82D64FH)
+
+
 # Joy-Con 2 Bridge
 
 Homebrew for a Switch 1 running Atmosphère: connects Joy-Con 2 controllers (Switch 2) via Bluetooth LE and presents them to the system as standard controllers.
